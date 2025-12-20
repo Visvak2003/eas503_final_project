@@ -98,13 +98,13 @@ if st.button("Predict", type="primary"):
             else:
                 data = resp.json()
                 preds = data.get("predictions", [])
-                probs = data.get("probabilities", [])
+                probs = data.get("probabilities", None)
 
                 if not preds:
                     st.warning("No predictions returned from API.")
                 else:
                     pred = preds[0]
-                    prob = probs[0] if probs else None
+                    prob = probs[0] if isinstance(probs, list) and probs else None
 
                     st.subheader("Prediction Result")
                     churn_label = "Yes" if pred == 1 else "No"

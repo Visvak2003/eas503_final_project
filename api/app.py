@@ -10,6 +10,7 @@ import pickle
 from pathlib import Path
 from typing import Any, Dict, List
 
+import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -22,6 +23,7 @@ MODEL_PATH = Path(os.getenv("MODEL_PATH", "/app/models/best_model.pkl"))
 DATASET_PATH = Path(
     os.getenv("DATASET_PATH", "/app/data/WA_Fn-UseC_-Telco-Customer-Churn.csv")
 )
+SCALER_PATH = Path(os.getenv("SCALER_PATH", "/app/models/scaler.pkl"))
 
 RAW_FEATURES = [
     "gender",
@@ -103,6 +105,16 @@ def _load_reference_data(path: Path):
     return X, total_charges_median
 
 
+def _load_scaler(path: Path) -> StandardScaler:
+    if not path.exists():
+        raise FileNotFoundError(f"Scaler file not found: {path}")
+    with open(path, "rb") as f:
+        scaler = pickle.load(f)
+    if not hasattr(scaler, "transform"):
+        raise ValueError("Loaded scaler does not support transform().")
+    return scaler
+
+
 def _validate_categories(df: pd.DataFrame):
     for col, allowed in CATEGORICAL_VALUES.items():
         if col not in df.columns:
@@ -117,7 +129,7 @@ def _validate_categories(df: pd.DataFrame):
 
 def _preprocess(
     instances: List[Dict[str, Any]],
-    reference_columns: List[str],
+    feature_columns: List[str],
     total_charges_median: float,
     scaler: StandardScaler,
 ) -> pd.DataFrame:
@@ -138,7 +150,7 @@ def _preprocess(
     X_raw["TotalCharges"] = X_raw["TotalCharges"].fillna(total_charges_median)
 
     X_encoded = pd.get_dummies(X_raw, drop_first=True)
-    X_encoded = X_encoded.reindex(columns=reference_columns, fill_value=0)
+    X_encoded = X_encoded.reindex(columns=feature_columns, fill_value=0)
 
     X_scaled = scaler.transform(X_encoded)
     return X_scaled
@@ -150,8 +162,19 @@ def _preprocess(
 try:
     model = _load_model(MODEL_PATH)
     reference_X, total_charges_median = _load_reference_data(DATASET_PATH)
-    scaler = StandardScaler().fit(reference_X)
-    reference_columns = list(reference_X.columns)
+    if SCALER_PATH.exists():
+        scaler = _load_scaler(SCALER_PATH)
+        if hasattr(scaler, "feature_names_in_"):
+            feature_columns = list(scaler.feature_names_in_)
+        else:
+            feature_columns = list(reference_X.columns)
+        if hasattr(scaler, "n_features_in_") and scaler.n_features_in_ != len(feature_columns):
+            raise ValueError(
+                f"Scaler expects {scaler.n_features_in_} features, but got {len(feature_columns)}."
+            )
+    else:
+        scaler = StandardScaler().fit(reference_X)
+        feature_columns = list(reference_X.columns)
 except Exception as e:
     raise RuntimeError(f"Failed to initialize model or data: {e}") from e
 
@@ -192,6 +215,8 @@ def health() -> Dict[str, str]:
         "model_loaded": str(model is not None),
         "model_path": str(MODEL_PATH),
         "dataset_path": str(DATASET_PATH),
+        "scaler_path": str(SCALER_PATH),
+        "scaler_from_file": str(SCALER_PATH.exists()),
     }
 
 
@@ -204,20 +229,31 @@ def predict(request: PredictRequest):
         )
 
     X_scaled = _preprocess(
-        request.instances, reference_columns, total_charges_median, scaler
+        request.instances, feature_columns, total_charges_median, scaler
     )
 
     try:
         preds = model.predict(X_scaled)
+        probas = None
         if hasattr(model, "predict_proba"):
             probas = model.predict_proba(X_scaled)[:, 1]
-        else:
-            probas = [float("nan")] * len(preds)
+        elif hasattr(model, "decision_function"):
+            scores = model.decision_function(X_scaled)
+            probas = 1.0 / (1.0 + np.exp(-scores))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Model prediction failed: {e}")
 
     preds_list = [int(p) for p in preds]
-    probas_list = [float(p) for p in probas]
+
+    if probas is None:
+        probas_list = [float(p) for p in preds_list]
+    else:
+        probas_arr = np.asarray(probas, dtype=float)
+        probas_arr = np.clip(probas_arr, 0.0, 1.0)
+        if not np.isfinite(probas_arr).all():
+            fallback = np.asarray(preds_list, dtype=float)
+            probas_arr = np.where(np.isfinite(probas_arr), probas_arr, fallback)
+        probas_list = probas_arr.tolist()
 
     return PredictResponse(
         predictions=preds_list,
